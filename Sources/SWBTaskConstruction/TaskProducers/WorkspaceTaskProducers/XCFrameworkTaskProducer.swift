@@ -97,6 +97,10 @@ final class XCFrameworkTaskProducer: StandardTaskProducer, TaskProducer {
             for buildFile in xcframeworksFor(phase: buildPhase) {
                 do {
                     let xcframeworkPath = buildFile.absolutePath
+                    // Track the metadata even if the XCFramework is missing or has no matching library, so that
+                    // fixing it invalidates the build description. Avoid tracking the whole XCFramework, since
+                    // unselected slices can't affect the build description.
+                    access(path: xcframeworkPath.join("Info.plist"))
                     let expectedSignature = (context.workspaceContext.workspace.lookupReference(for: buildFile.reference.guid) as? FileReference)?.expectedSignature
                     try context.globalProductPlan.xcframeworkContext.add(xcframeworkPath, for: configuredTarget, expectedSignature: expectedSignature) { xcframework in
                         guard let library = xcframework.findLibrary(sdk: context.sdk, sdkVariant: context.sdkVariant, architectures: context.settings.globalScope.evaluate(BuiltinMacros.ARCHS)) else {
@@ -140,8 +144,7 @@ final class XCFrameworkTaskProducer: StandardTaskProducer, TaskProducer {
                     expectedSignatures = nil
                 }
 
-                // Only metadata and the selected library can affect this build description.
-                access(path: config.path.join("Info.plist"))
+                // Only metadata (tracked during planning) and the selected library can affect this build description.
                 access(path: config.path.join(config.libraryIdentifier))
                 await context.processXCFrameworkLibrarySpec.constructTasks(CommandBuildContext(producer: context, scope: scope, inputs: [FileToBuild(context: context, absolutePath: config.path)], outputs: config.outputs, commandOrderingInputs: outputDirectoryIsBuildDirectory ? [delegate.createBuildDirectoryNode(absolutePath: config.outputDirectory)] : []), delegate, platform: config.platform, environment: config.environment, libraryIdentifier: config.libraryIdentifier, outputDirectory: config.outputDirectory, libraryPath: config.libraryPath, expectedSignatures: expectedSignatures)
 
