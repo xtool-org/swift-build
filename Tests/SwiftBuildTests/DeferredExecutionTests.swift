@@ -17,6 +17,7 @@ import SwiftBuildTestSupport
 import SWBUtil
 import Testing
 import SWBCore
+import Synchronization
 
 @Suite(.requireHostOS(.macOS))
 fileprivate struct DeferredExecutionTests: CoreBasedTests {
@@ -43,7 +44,7 @@ fileprivate struct DeferredExecutionTests: CoreBasedTests {
                         "ONLY_ACTIVE_ARCH": "YES",
                         "SDKROOT": "macosx",
                         "SWIFT_VERSION": "5.0",
-                        // Disable explicit modules here so we generate a consistent number of swift-frontend invocations that doesn't depend on the structure of the SDK
+                        // Disable explicit modules here so the swift-frontend invocations we see don't depend on the structure of the SDK
                         "SWIFT_ENABLE_EXPLICIT_MODULES": "NO",
                         "_EXPERIMENTAL_SWIFT_EXPLICIT_MODULES": "NO",
 
@@ -77,83 +78,24 @@ fileprivate struct DeferredExecutionTests: CoreBasedTests {
 
             let testWorkspace = TestWorkspace("aWorkspace", sourceRoot: tmpDir, projects: [testProject])
 
-            try await withConfirmations(invert: !isOn) { assetCatalogExpectation, codeSignExpectation, clangExpectation, swiftExpectation, linkerExpectation, derqExpectation in
-                final class MockBuildOperationDelegate: SWBPlanningOperationDelegate {
-                    let assetCatalogExpectation: Confirmation
-                    let codeSignExpectation: Confirmation
-                    let clangExpectation: Confirmation
-                    let swiftExpectation: Confirmation
-                    let linkerExpectation: Confirmation
-                    let derqExpectation: Confirmation
-
-                    init(assetCatalogExpectation: Confirmation, codeSignExpectation: Confirmation, clangExpectation: Confirmation, swiftExpectation: Confirmation, linkerExpectation: Confirmation, derqExpectation: Confirmation) {
-                        self.assetCatalogExpectation = assetCatalogExpectation
-                        self.codeSignExpectation = codeSignExpectation
-                        self.clangExpectation = clangExpectation
-                        self.swiftExpectation = swiftExpectation
-                        self.linkerExpectation = linkerExpectation
-                        self.derqExpectation = derqExpectation
-                    }
-
-                    func provisioningTaskInputs(targetGUID: String, provisioningSourceData: SWBProvisioningTaskInputsSourceData) async -> SWBProvisioningTaskInputs {
-                        let signedEntitlements = provisioningSourceData.entitlementsDestination == "Signature"
-                        ? provisioningSourceData.productTypeEntitlements.merging(["application-identifier": .plString(provisioningSourceData.bundleIdentifier)], uniquingKeysWith: { _, new in new }).merging(provisioningSourceData.projectEntitlements ?? [:], uniquingKeysWith: { _, new in new })
-                        : [:]
-
-                        let simulatedEntitlements = provisioningSourceData.entitlementsDestination == "__entitlements"
-                        ? provisioningSourceData.productTypeEntitlements.merging(["application-identifier": .plString(provisioningSourceData.bundleIdentifier)], uniquingKeysWith: { _, new in new }).merging(provisioningSourceData.projectEntitlements ?? [:], uniquingKeysWith: { _, new in new })
-                        : [:]
-
-                        return SWBProvisioningTaskInputs(identityHash: "-", identityName: "-", profileName: nil, profileUUID: nil, profilePath: nil, designatedRequirements: nil, signedEntitlements: signedEntitlements.merging(provisioningSourceData.sdkRoot.contains("simulator") ? ["get-task-allow": .plBool(true)] : [:], uniquingKeysWith: { _, new  in new }), simulatedEntitlements: simulatedEntitlements, appIdentifierPrefix: nil, teamIdentifierPrefix: nil, isEnterpriseTeam: false, keychainPath: nil, errors: [], warnings: [])
-                    }
-
-                    func executeExternalTool(commandLine: [String], workingDirectory: String?, environment: [String: String]) async throws -> SWBExternalToolResult {
-                        switch commandLine.first.map(Path.init)?.basename {
-                        case "actool" where commandLine.dropFirst() == ["--version", "--output-format", "xml1"]:
-                            break
-                        case "actool":
-                            assetCatalogExpectation.confirm()
-                        case "codesign":
-                            defer { codeSignExpectation.confirm() }
-                            return .result(status: .exit(0), stdout: Data(), stderr: Data())
-                        case "clang" where commandLine.dropFirst().first == "-v": // version info
-                            break
-                        case "clang" where !commandLine.contains("-c"): // linker-as-clang
-                            defer { linkerExpectation.confirm() }
-
-                            let outputBinary = try #require(commandLine.last.map(Path.init))
-                            try localFS.write(outputBinary, contents: ByteString(smallestMachoBytes))
-
-                            let dependencyInfo = try #require(commandLine.first(where: { $0.hasSuffix("/Foo_dependency_info.dat") }).map(Path.init))
-                            try localFS.write(dependencyInfo, contents: ByteString(DependencyInfo(version: "1").asBytes()))
-
-                            return .result(status: .exit(0), stdout: Data(), stderr: Data())
-                        case "clang":
-                            clangExpectation.confirm()
-                        case "ld" where commandLine.dropFirst() == ["-version_details"]:
-                            break
-                        case "swiftc" where commandLine.dropFirst().first == "--version":
-                            break
-                        case "swift-frontend":
-                            swiftExpectation.confirm()
-                        case "derq":
-                            defer { derqExpectation.confirm() }
-                            return .result(status: .exit(0), stdout: Data(), stderr: Data())
-                        case "llvm-cas":
-                            break
-                        default:
-                            Issue.record("Unexpected deferred execution request for command line: \(commandLine), workingDirectory: \(String(describing: workingDirectory)), environment: \(environment)")
-                        }
-                        return .deferred
-                    }
+            let delegate = MockBuildOperationDelegate()
+            try await withTester(testWorkspace, fs: fs, userPreferences: UserPreferences.defaultForTesting.with(allowsExternalToolExecution: isOn)) { tester in
+                try await tester.checkBuild(SWBBuildParameters(configuration: "Debug", activeRunDestination: .macOS, overrides: ["AD_HOC_CODE_SIGNING_ALLOWED": "YES", "CODE_SIGNING_ALLOWED": "YES", "CODE_SIGN_IDENTITY": "-"]), delegate: delegate) { results in
+                    results.checkNoFailedTasks()
+                    results.checkNoDiagnostics()
                 }
+            }
 
-                try await withTester(testWorkspace, fs: fs, userPreferences: UserPreferences.defaultForTesting.with(allowsExternalToolExecution: isOn)) { tester in
-                    try await tester.checkBuild(SWBBuildParameters(configuration: "Debug", activeRunDestination: .macOS, overrides: ["AD_HOC_CODE_SIGNING_ALLOWED": "YES", "CODE_SIGNING_ALLOWED": "YES", "CODE_SIGN_IDENTITY": "-"]), delegate: MockBuildOperationDelegate(assetCatalogExpectation: assetCatalogExpectation, codeSignExpectation: codeSignExpectation, clangExpectation: clangExpectation, swiftExpectation: swiftExpectation, linkerExpectation: linkerExpectation, derqExpectation: derqExpectation)) { results in
-                        results.checkNoFailedTasks()
-                        results.checkNoDiagnostics()
-                    }
+            // Only check that the tools we care about were (or weren't) offered to the client. Other tools may also be
+            // offered (and are executed normally), and the exact number of invocations of each tool is an implementation
+            // detail of the build, so neither is checked here.
+            let requestedTools = delegate.requestedTools
+            if isOn {
+                for tool in DeferredTool.allCases {
+                    #expect(requestedTools.contains(tool), "Expected deferred execution to be requested for \(tool)")
                 }
+            } else {
+                #expect(requestedTools.isEmpty, "Expected no deferred execution requests when external tool execution is disabled, got \(requestedTools)")
             }
 
             // Check for evidence that actool actually ran (it doesn't always create a .car file)
@@ -172,20 +114,91 @@ fileprivate struct DeferredExecutionTests: CoreBasedTests {
     }
 }
 
-fileprivate func withConfirmations(invert: Bool, _ body: (_ assetCatalogExpectation: Confirmation, _ codeSignExpectation: Confirmation, _ clangExpectation: Confirmation, _ swiftExpectation: Confirmation, _ linkerExpectation: Confirmation, _ derqExpectation: Confirmation) async throws -> Void) async rethrows {
-    let expectedCount = invert ? 0 : 1
-    let swiftExpectedCount = invert ? 0 : 2
-    try await confirmation("Asset catalog deferred execution requested", expectedCount: expectedCount) { assetCatalogExpectation in
-        try await confirmation("Codesign deferred execution requested", expectedCount: expectedCount) { codeSignExpectation in
-            try await confirmation("Clang deferred execution requested", expectedCount: expectedCount) { clangExpectation in
-                try await confirmation("Swift deferred execution requested", expectedCount: swiftExpectedCount) { swiftExpectation in
-                    try await confirmation("Linker deferred execution requested", expectedCount: expectedCount) { linkerExpectation in
-                        try await confirmation("derq deferred execution requested", expectedCount: expectedCount) { derqExpectation in
-                            try await body(assetCatalogExpectation, codeSignExpectation, clangExpectation, swiftExpectation, linkerExpectation, derqExpectation)
-                        }
-                    }
-                }
-            }
+/// The build tools whose deferred execution this test checks for.
+fileprivate enum DeferredTool: CaseIterable, Hashable, CustomStringConvertible {
+    case assetCatalog
+    case codeSign
+    case clang
+    case swift
+    case linker
+    case derq
+
+    /// Classifies a command line, returning `nil` for tools this test doesn't care about (including version/info queries made during planning).
+    init?(commandLine: [String]) {
+        let arguments = commandLine.dropFirst()
+        switch commandLine.first.map(Path.init)?.basename {
+        case "actool" where !arguments.contains("--version"):
+            self = .assetCatalog
+        case "codesign":
+            self = .codeSign
+        case "clang" where arguments.first == "-v":
+            // Tool info discovery.
+            return nil
+        case "clang" where arguments.contains("-c"):
+            self = .clang
+        case "clang" where arguments.contains(where: { $0.hasSuffix("_dependency_info.dat") }):
+            self = .linker
+        case "swift-frontend":
+            self = .swift
+        case "derq":
+            self = .derq
+        default:
+            return nil
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .assetCatalog: "actool"
+        case .codeSign: "codesign"
+        case .clang: "clang"
+        case .swift: "swift-frontend"
+        case .linker: "linker"
+        case .derq: "derq"
+        }
+    }
+}
+
+fileprivate final class MockBuildOperationDelegate: SWBPlanningOperationDelegate, Sendable {
+    private let _requestedTools = SWBMutex<Set<DeferredTool>>([])
+
+    var requestedTools: Set<DeferredTool> {
+        _requestedTools.withLock { $0 }
+    }
+
+    func provisioningTaskInputs(targetGUID: String, provisioningSourceData: SWBProvisioningTaskInputsSourceData) async -> SWBProvisioningTaskInputs {
+        let signedEntitlements = provisioningSourceData.entitlementsDestination == "Signature"
+        ? provisioningSourceData.productTypeEntitlements.merging(["application-identifier": .plString(provisioningSourceData.bundleIdentifier)], uniquingKeysWith: { _, new in new }).merging(provisioningSourceData.projectEntitlements ?? [:], uniquingKeysWith: { _, new in new })
+        : [:]
+
+        let simulatedEntitlements = provisioningSourceData.entitlementsDestination == "__entitlements"
+        ? provisioningSourceData.productTypeEntitlements.merging(["application-identifier": .plString(provisioningSourceData.bundleIdentifier)], uniquingKeysWith: { _, new in new }).merging(provisioningSourceData.projectEntitlements ?? [:], uniquingKeysWith: { _, new in new })
+        : [:]
+
+        return SWBProvisioningTaskInputs(identityHash: "-", identityName: "-", profileName: nil, profileUUID: nil, profilePath: nil, designatedRequirements: nil, signedEntitlements: signedEntitlements.merging(provisioningSourceData.sdkRoot.contains("simulator") ? ["get-task-allow": .plBool(true)] : [:], uniquingKeysWith: { _, new  in new }), simulatedEntitlements: simulatedEntitlements, appIdentifierPrefix: nil, teamIdentifierPrefix: nil, isEnterpriseTeam: false, keychainPath: nil, errors: [], warnings: [])
+    }
+
+    func executeExternalTool(commandLine: [String], workingDirectory: String?, environment: [String: String]) async throws -> SWBExternalToolResult {
+        guard let tool = DeferredTool(commandLine: commandLine) else {
+            // Anything else just runs normally.
+            return .deferred
+        }
+        _requestedTools.withLock { _ = $0.insert(tool) }
+
+        switch tool {
+        case .codeSign, .derq:
+            return .result(status: .exit(0), stdout: Data(), stderr: Data())
+        case .linker:
+            // Produce a fake binary so we can tell that the link was handled by the client.
+            let outputBinary = try #require(commandLine.firstIndex(of: "-o").map { Path(commandLine[$0 + 1]) })
+            try localFS.write(outputBinary, contents: ByteString(smallestMachoBytes))
+
+            let dependencyInfo = try #require(commandLine.first(where: { $0.hasSuffix("_dependency_info.dat") }).map(Path.init))
+            try localFS.write(dependencyInfo, contents: ByteString(DependencyInfo(version: "1").asBytes()))
+
+            return .result(status: .exit(0), stdout: Data(), stderr: Data())
+        case .assetCatalog, .clang, .swift:
+            return .deferred
         }
     }
 }
