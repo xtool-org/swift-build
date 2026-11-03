@@ -3721,10 +3721,19 @@ public final class SwiftCompilerSpec : CompilerSpec, SpecIdentifierType, SwiftDi
             "-emit-localized-strings-path",
             "-pch-output-dir",
             "-const-gather-protocols-list",
-            "-dependency-scan-serialize-diagnostics-path",
-            "-dependency-scan-serialize-diagnostics-sarif-path"
         ] {
             removeWithParameter(arg)
+        }
+
+        // Don't clobber the original dependency scan diagnostics files...
+        for (arg, suffix) in [
+            ("-dependency-scan-serialize-diagnostics-path", "-dependency-scan.dia"),
+            ("-dependency-scan-serialize-diagnostics-sarif-path", "-dependency-scan.sarif"),
+        ] where commandLine.contains(arg) {
+            removeWithParameter(arg)
+            // ...but provide a scratch path in their stead. If we don't supply these args, the driver will
+            // write the diagnostics into the cwd of this process if in XOJIT mode
+            commandLine += [arg, basePath.str + suffix]
         }
 
         // For some old version of swift driver, the output path for bridging header pch is not stable,
