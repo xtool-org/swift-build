@@ -8480,6 +8480,91 @@ fileprivate struct TaskConstructionTests: CoreBasedTests {
         }
     }
 
+    /// SwiftPM adds platform filters to binary target build files when they're reached through a conditional
+    /// target dependency. Ensure those are respected when embedding the XCFramework.
+    @Test(.requireSDKs(.macOS), arguments: [true, false])
+    func applicationWithConditionalPackageXCFramework(filterMatchesDestination: Bool) async throws {
+        try await withTemporaryDirectory { tmpDirPath async throws -> Void in
+            let infoLookup = try await getCore()
+            let frameworkPath = try await InstalledXcode.currentlySelected().compileFramework(path: tmpDirPath.join("macos"), platform: .macOS, infoLookup: infoLookup, archs: ["arm64"], useSwift: true, static: false)
+            let outputPath = tmpDirPath.join("Test/aProject/Sources/sample.xcframework")
+            let commandLine = ["createXCFramework", "-framework", frameworkPath.str, "-output", outputPath.str]
+            let (result, message) = XCFramework.createXCFramework(commandLine: commandLine, currentWorkingDirectory: tmpDirPath, infoLookup: infoLookup)
+            #expect(result, "unable to build xcframework: \(message)")
+            let packageOutputPath = tmpDirPath.join("Test/aPackageProject/Sources/sample.xcframework")
+            try localFS.createDirectory(packageOutputPath.dirname, recursive: true)
+            try localFS.copy(outputPath, to: packageOutputPath)
+
+            let testWorkspace = TestWorkspace(
+                "Test",
+                sourceRoot: tmpDirPath.join("Test"),
+                projects: [
+                    TestProject(
+                        "aProject",
+                        groupTree: TestGroup(
+                            "Sources", path: "Sources", children: [
+                                TestFile("main.c"),
+                            ]),
+                        buildConfigurations: [TestBuildConfiguration(
+                            "Debug",
+                            buildSettings: [
+                                "PRODUCT_NAME": "$(TARGET_NAME)",
+                                "GENERATE_INFOPLIST_FILE": "YES",
+                                "CODE_SIGN_IDENTITY": "-",
+                            ]
+                        )],
+                        targets: [
+                            TestStandardTarget(
+                                "App", type: .application,
+                                buildPhases: [
+                                    TestSourcesBuildPhase(["main.c"]),
+                                    TestFrameworksBuildPhase([TestBuildFile(.target("P1Product"))]),
+                                ], dependencies: ["P1Product"]),
+                        ]),
+                    TestPackageProject(
+                        "aPackageProject",
+                        groupTree: TestGroup(
+                            "Sources", path: "Sources", children: [
+                                TestFile("sample.xcframework", guid: "PKG-sample.xcframework"),
+                            ]),
+                        buildConfigurations: [TestBuildConfiguration(
+                            "Debug",
+                            buildSettings: [
+                                "PRODUCT_NAME": "$(TARGET_NAME)",
+                            ]
+                        )],
+                        targets: [
+                            TestPackageProductTarget(
+                                "P1Product",
+                                frameworksBuildPhase: TestFrameworksBuildPhase([
+                                    TestBuildFile(
+                                        "sample.xcframework",
+                                        codeSignOnCopy: true,
+                                        platformFilters: filterMatchesDestination ? PlatformFilter.macOSFilters : PlatformFilter.linuxFilters
+                                    ),
+                                ])),
+                        ]),
+                ])
+            let tester = try await TaskConstructionTester(getCore(), testWorkspace)
+
+            let parameters = BuildParameters(configuration: "Debug")
+            let appTarget = try #require(tester.workspace.allTargets.first { $0.name == "App" })
+            let request = BuildRequest(parameters: parameters, buildTargets: [BuildRequest.BuildTargetInfo(parameters: parameters, target: appTarget)], continueBuildingAfterErrors: false, useParallelTargets: true, useImplicitDependencies: true, useDryRun: false)
+
+            await tester.checkBuild(runDestination: .macOS, buildRequest: request, fs: localFS) { results in
+                results.checkNoDiagnostics()
+
+                results.checkTarget("App") { target in
+                    if filterMatchesDestination {
+                        results.checkTask(.matchTarget(target), .matchRuleType("Copy"), .matchRuleItemBasename("sample.framework")) { _ in }
+                    } else {
+                        results.checkNoTask(.matchTarget(target), .matchRuleType("Copy"), .matchRuleItemBasename("sample.framework"))
+                    }
+                }
+            }
+        }
+    }
+
     @Test(.requireSDKs(.macOS))
     func createBuildDirectoryOrdering() async throws {
         try await withTemporaryDirectory { tmpDir in

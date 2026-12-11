@@ -170,9 +170,9 @@ final class SwiftPackageCopyFilesTaskProducer: CopyFilesTaskProducer {
                 if case .targetProduct(let guid) = firstBuildFile.buildableItem, let _target = context.workspaceContext.workspace.target(for: guid)  {
                     target = _target
                 } else {
-                    // If this isn't a target product reference, it has to be a `binaryTarget` which does not support platform filters by definition, so we can return the first build file instead.
-                    assert(aggregatedPlatformFilters.isEmpty)
-                    return firstBuildFile
+                    // If this isn't a target product reference, it has to be a `binaryTarget`. These can have platform
+                    // filters if the binary target is reached through a conditional target dependency, so preserve them.
+                    return firstBuildFile.withPlatformFilters(aggregatedPlatformFilters)
                 }
 
                 return BuildFile(guid: firstBuildFile.guid, targetProductGuid: target.guid, platformFilters: aggregatedPlatformFilters)

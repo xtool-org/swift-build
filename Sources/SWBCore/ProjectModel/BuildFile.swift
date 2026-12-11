@@ -198,6 +198,28 @@ public final class BuildFile: ProjectModelItem {
         self.resourceRule = .process
     }
 
+    private init(copying other: BuildFile, platformFilters: Set<PlatformFilter>) {
+        self.guid = other.guid
+        self.buildableItem = other.buildableItem
+        self.headerVisibility = other.headerVisibility
+        self.additionalArgs = other.additionalArgs
+        self.decompress = other.decompress
+        self.migCodegenFiles = other.migCodegenFiles
+        self.intentsCodegenVisibility = other.intentsCodegenVisibility
+        self.resourceRule = other.resourceRule
+        self.codeSignOnCopy = other.codeSignOnCopy
+        self.removeHeadersOnCopy = other.removeHeadersOnCopy
+        self.shouldLinkWeakly = other.shouldLinkWeakly
+        self.assetTags = other.assetTags
+        self.platformFilters = platformFilters
+        self.shouldWarnIfNoRuleToProcess = other.shouldWarnIfNoRuleToProcess
+    }
+
+    /// Returns a copy of this build file with the given platform filters.
+    public func withPlatformFilters(_ platformFilters: Set<PlatformFilter>) -> BuildFile {
+        platformFilters == self.platformFilters ? self : BuildFile(copying: self, platformFilters: platformFilters)
+    }
+
     public var description: String
     {
         // It would be convenient to emit something to identify the reference here.
