@@ -325,4 +325,68 @@ fileprivate struct ObjectLibraryTaskConstructionTests: CoreBasedTests {
             }
         }
     }
+
+    /// A static library whose only inputs are object libraries has nothing to put in a file list.
+    /// Some archivers (e.g. llvm-libtool-darwin) reject an empty file list, so we shouldn't pass one.
+    @Test(.requireSDKs(.macOS))
+    func objectLibraryAsOnlyStaticInputOmitsFileList() async throws {
+        let testWorkspace = TestWorkspace(
+            "Test",
+            projects: [
+                TestPackageProject(
+                    "aProject",
+                    groupTree: TestGroup(
+                        "Sources",
+                        children: [
+                            TestFile("a.swift")
+                        ]),
+                    buildConfigurations: [
+                        TestBuildConfiguration(
+                            "Debug",
+                            buildSettings: [
+                                "CODE_SIGNING_ALLOWED": "NO",
+                                "PRODUCT_NAME": "$(TARGET_NAME)",
+                                "SWIFT_VERSION": try await swiftVersion,
+                                "SWIFT_EXEC": try await swiftCompilerPath.str,
+                                "LIBTOOL": try await libtoolPath.str,
+                            ])
+                    ],
+                    targets: [
+                        TestStandardTarget(
+                            "StaticLib",
+                            type: .staticLibrary,
+                            buildPhases: [
+                                TestFrameworksBuildPhase([
+                                    "Library.objlib"
+                                ]),
+                                TestSourcesBuildPhase([]),
+                            ],
+                            dependencies: [
+                                "Library"
+                            ]
+                        ),
+                        TestStandardTarget(
+                            "Library",
+                            type: .objectLibrary,
+                            buildPhases: [
+                                TestSourcesBuildPhase([
+                                    "a.swift"
+                                ])
+                            ]
+                        ),
+                    ])
+            ])
+
+        let core = try await getCore()
+        let tester = try TaskConstructionTester(core, testWorkspace)
+
+        await tester.checkBuild(BuildParameters(configuration: "Debug", overrides: [:]), runDestination: .macOS) { results in
+            results.checkNoDiagnostics()
+            results.checkTask(.matchRuleType("Libtool")) { task in
+                task.checkCommandLineMatches([.and(.suffix("args.resp"), .prefix("@"))])
+                task.checkCommandLineDoesNotContain("-filelist")
+            }
+            results.checkNoTask(.matchRuleType("WriteAuxiliaryFile"), .matchRuleItemPattern(.suffix(".LinkFileList")))
+        }
+    }
 }

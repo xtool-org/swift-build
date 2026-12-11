@@ -1846,10 +1846,23 @@ public final class LibtoolLinkerSpec : GenericLinkerSpec, SpecIdentifierType, @u
         var inputPaths = cbc.inputs.map({ $0.absolutePath })
         var specialArgs = [String]()
 
+        // Some archivers (e.g. llvm-libtool-darwin) reject an empty file list, so omit it when there
+        // are no direct inputs. This is the case for package products, whose contents are entirely
+        // object libraries.
+        let omitFileList = cbc.inputs.isEmpty
+        let fileListLookup: ((MacroDeclaration) -> MacroExpression?)? = omitFileList ? { macro in
+            switch macro {
+            case BuiltinMacros.__INPUT_FILE_LIST_PATH__:
+                return cbc.scope.namespace.parseLiteralString("")
+            default:
+                return nil
+            }
+        } : nil
+
         if cbc.scope.evaluate(BuiltinMacros.LIBTOOL_USE_RESPONSE_FILE) {
             // Define the linker file list.
             let fileListPath = cbc.scope.evaluate(BuiltinMacros.__INPUT_FILE_LIST_PATH__)
-            if !fileListPath.isEmpty {
+            if !fileListPath.isEmpty && !omitFileList {
                 cbc.producer.writeFileSpec.constructFileTasks(CommandBuildContext(producer: cbc.producer, scope: cbc.scope, inputs: [], output: fileListPath), delegate, contents: inputFileListContents(cbc), permissions: nil, preparesForIndexing: false, additionalTaskOrderingOptions: [.immediate, .ignorePhaseOrdering])
                 inputPaths.append(fileListPath)
             }
@@ -1913,7 +1926,7 @@ public final class LibtoolLinkerSpec : GenericLinkerSpec, SpecIdentifierType, @u
         let optionContext = await discoveredCommandLineToolSpecInfo(cbc.producer, cbc.scope, delegate)
 
         // Generate the command line.
-        let generatedCommandLine = await commandLineFromTemplate(cbc, delegate, optionContext: optionContext, specialArgs: specialArgs).map(\.asString)
+        let generatedCommandLine = await commandLineFromTemplate(cbc, delegate, optionContext: optionContext, specialArgs: specialArgs, lookup: fileListLookup).map(\.asString)
 
         // Remove argument quoting (-Xstatic-lib-tool) if we're not using a compiler to drive libtool.
         let invokingLibtoolDirectly = (cbc.scope.evaluate(BuiltinMacros.LIBTOOL_DRIVER) == "libtool")
